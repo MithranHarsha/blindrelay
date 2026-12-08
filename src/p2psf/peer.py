@@ -9,7 +9,7 @@ from collections import Counter
 from . import transport as t
 from .candidates import (HOST, RELAY, SRFLX, Addr, Candidate, local_ipv4_addresses)
 from .config import Config
-from .errors import HandshakeError, PacketError
+from .errors import HandshakeError, P2PError, PacketError
 from .handshake import (MSG1, MSG2, MSG3, HandshakeResult, Initiator, Responder, message_type)
 from .identity import PEER_ID_LEN, Identity, KnownPeers
 from .netio import DirectTransport, resolve
@@ -37,7 +37,11 @@ class Session:
             config.rekey_packets, config.rekey_seconds)
         self.paths = PathManager(self, config, controlling=result.is_initiator)
         self.messages: asyncio.Queue[bytes] = asyncio.Queue()
-        self.reliable = Reliable(self.send_datagram_raw, self.messages.put_nowait)
+        self.reliable = Reliable(
+            self.send_datagram_raw,
+            self.messages.put_nowait,
+            rtt_getter=lambda: self.paths.active.rtt if self.paths.active else None,
+        )
         self.closed = asyncio.Event()
         self._connected = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -154,7 +158,7 @@ class Session:
             "role": "controlling" if self.paths.controlling else "controlled",
             "active_path": str(active) if active else None,
             "active_type": active.type if active else None,
-            "rtt_ms": round(active.rtt * 1000, 2) if active and active.rtt else None,
+            "rtt_ms": round(active.rtt * 1000, 2) if active and active.rtt is not None else None,
             "packets_sent": self.counters["packets_sent"],
             "packets_received": self.counters["packets_received"],
             "replays_dropped": self.counters["replay_dropped"],
@@ -162,7 +166,7 @@ class Session:
             "key_epoch": {"send": self.channel.send_epoch, "recv": self.channel.recv_epoch},
             "unacked_messages": self.reliable.unacked,
             "paths": [{"path": str(p), "state": p.state.value,
-                       "rtt_ms": round(p.rtt * 1000, 2) if p.rtt else None}
+                       "rtt_ms": round(p.rtt * 1000, 2) if p.rtt is not None else None}
                       for p in self.paths.paths.values()],
             "switches": list(self.paths.history),
         }
@@ -180,6 +184,8 @@ class Peer:
         self.bind_host = bind_host
         self.port = port  # fixed local UDP port for the first socket (0 = any)
         self.advertise = advertise  # replaces the direct candidates (testing/port forwards)
+        if expect and not self.known.get(expect) and len(expect) != PEER_ID_LEN:
+            raise P2PError(f"unknown alias '{expect}'; pass a 26-character peer ID the first time")
         self.expect = expect  # only accept this alias / peer ID
         self.counters: Counter = Counter()
         self.direct: DirectTransport | None = None
@@ -198,7 +204,11 @@ class Peer:
 
     async def start(self) -> None:
         await self._open_transports()
-        await self.signaling.connect()
+        try:
+            await self.signaling.connect()
+        except Exception:
+            await self.close()
+            raise
         if self.config.watch_interval and self.bind_host == "0.0.0.0":
             self._watcher = asyncio.get_running_loop().create_task(self._watch_network())
 

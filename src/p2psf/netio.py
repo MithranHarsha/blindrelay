@@ -93,6 +93,8 @@ class DirectTransport(asyncio.DatagramProtocol):
         request = (REFLECT_REQUEST + txid).ljust(REFLECT_REQUEST_LEN, b"\0")
         try:
             for _ in range(attempts):
+                if self.closed or self._transport is None:
+                    return None
                 self._transport.sendto(request, server)
                 try:
                     return await asyncio.wait_for(asyncio.shield(future), timeout)

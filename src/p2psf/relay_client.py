@@ -72,6 +72,8 @@ class RelayTransport(asyncio.DatagramProtocol):
             lambda: self, local_addr=("0.0.0.0", 0))
         self._allocated = loop.create_future()
         for _ in range(attempts):
+            if self.closed or self._transport is None:
+                break
             self._nonce = os.urandom(16)
             self._transport.sendto(
                 allocate_message(self.identity, self._nonce, int(time.time())), self.server)

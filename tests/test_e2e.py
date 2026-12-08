@@ -54,9 +54,17 @@ class Proc:
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+                try:
+                    tcp.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
+    raise OSError("could not find a port free on both TCP and UDP")
 
 
 async def run_chat(tmp_path, procs, host, bind, ns=(None, None, None)):
@@ -150,7 +158,7 @@ def test_demo_script():
 
 
 def test_received_file_names_cannot_escape(tmp_path):
-    from p2psf.cli import FileReceiver, clean
+    from p2psf.cli import FileReceiver, _unquote_path, clean, sanitize_filename
 
     receiver = FileReceiver(tmp_path / "inbox")
     receiver.start(b'{"name": "../../.ssh/authorized_keys", "size": 1}')
@@ -158,6 +166,58 @@ def test_received_file_names_cannot_escape(tmp_path):
     receiver.end()
     assert [p.name for p in (tmp_path / "inbox").iterdir()] == ["authorized_keys"]
     assert clean("hi\x1b[2Jthere") == "hi?[2Jthere"
+    assert sanitize_filename(r"..\..\evil.txt") == "evil.txt"
+    assert sanitize_filename("CON") == "file-CON"
+    assert sanitize_filename("nul.txt") == "file-nul.txt"
+    assert _unquote_path(' "my folder/a file.txt" ') == Path("my folder/a file.txt")
+
+
+def test_file_receiver_verifies_sha256_and_discards_corrupt(tmp_path):
+    import hashlib
+    import json
+
+    from p2psf.cli import FileReceiver
+
+    inbox = tmp_path / "inbox"
+    receiver = FileReceiver(inbox)
+    good = b"hello verified file"
+    digest = hashlib.sha256(good).hexdigest()
+    receiver.start(json.dumps({"name": "good.txt", "size": len(good), "sha256": digest}).encode())
+    receiver.chunk(good)
+    receiver.end()
+    assert (inbox / "good.txt").read_bytes() == good
+
+    receiver.start(json.dumps({"name": "bad.txt", "size": 4, "sha256": "0" * 64}).encode())
+    receiver.chunk(b"abcd")
+    receiver.end()
+    assert not (inbox / "bad.txt").exists()
+    assert not list(inbox.glob("*.part"))
+
+    receiver.start(json.dumps({"name": "partial.txt", "size": 10}).encode())
+    receiver.chunk(b"abc")
+    receiver.close()
+    assert not (inbox / "partial.txt").exists()
+    assert not list(inbox.glob("*.part"))
+
+
+def test_cli_pin_management_commands(tmp_path, capsys):
+    from p2psf.cli import build_parser, run
+    from p2psf.identity import Identity, KnownPeers
+
+    home = tmp_path / "home"
+    bob = Identity.generate()
+    KnownPeers(home / "known_peers.json").check_and_pin("bob", bob.public_bytes)
+    parser = build_parser()
+
+    assert asyncio.run(run(parser.parse_args(["peers", "--home", str(home)]))) == 0
+    captured = capsys.readouterr().out
+    assert "bob" in captured and bob.peer_id in captured
+
+    assert asyncio.run(run(parser.parse_args(["verify", "bob", "--home", str(home)]))) == 0
+    assert KnownPeers(home / "known_peers.json").get("bob")["verified"] is True
+
+    assert asyncio.run(run(parser.parse_args(["unpin", "bob", "--home", str(home)]))) == 0
+    assert KnownPeers(home / "known_peers.json").list_all() == {}
 
 
 # --- network namespaces (Linux, root) ----------------------------------------

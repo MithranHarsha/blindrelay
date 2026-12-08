@@ -55,12 +55,39 @@ class SignalServer:
         self._udp: asyncio.DatagramTransport | None = None
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(
-            self._handle, self.host, self.port, limit=MAX_LINE)
-        self.port = self._server.sockets[0].getsockname()[1]
-        # The reflector shares the port number (UDP).
-        self._udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            lambda: _Reflector(self), local_addr=(self.host, self.port))
+        if self.port != 0:
+            self._server = await asyncio.start_server(
+                self._handle, self.host, self.port, limit=MAX_LINE)
+            try:
+                # The reflector shares the port number (UDP).
+                self._udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: _Reflector(self), local_addr=(self.host, self.port))
+            except OSError:
+                self._server.close()
+                await self._server.wait_closed()
+                self._server = None
+                raise
+        else:
+            loop = asyncio.get_running_loop()
+            discarded: list[asyncio.DatagramTransport] = []
+            try:
+                for attempt in range(32):
+                    udp, _ = await loop.create_datagram_endpoint(
+                        lambda: _Reflector(self), local_addr=(self.host, 0))
+                    bound_port = udp.get_extra_info("sockname")[1]
+                    try:
+                        self._server = await asyncio.start_server(
+                            self._handle, self.host, bound_port, limit=MAX_LINE)
+                        self._udp = udp
+                        self.port = bound_port
+                        break
+                    except OSError:
+                        discarded.append(udp)
+                        if attempt == 31:
+                            raise
+            finally:
+                for udp in discarded:
+                    udp.close()
         log.info("signaling (TCP) and reflector (UDP) on %s:%d", self.host, self.port)
 
     @property
