@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "p2p-secure-fallback"
+version = "0.1.0"
+description = "End-to-end encrypted P2P sessions with authenticated direct/relay path switching"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+p2psf-peer = "p2psf.cli:main"
+p2psf-signal = "servers.signal_server:main"
+p2psf-relay = "servers.relay_server:main"
+p2psf-proxy = "servers.onpath_proxy:main"
+
+[tool.setuptools.packages.find]
+where = ["src", "."]
+include = ["p2psf*", "servers*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src", "."]

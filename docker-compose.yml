@@ -1,0 +1,19 @@
+# Optional. `docker compose run --rm tests` runs the whole suite, including the
+# two NATed network namespaces (which need a privileged container).
+# `PUBLIC_IP=<server ip> docker compose up -d signal relay` runs the servers.
+services:
+  tests:
+    build: .
+    privileged: true
+    command: pytest -q -p no:cacheprovider
+    profiles: [test]
+  signal:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    command: p2psf-signal --host 0.0.0.0 --port 7400
+  relay:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    command: p2psf-relay --host 0.0.0.0 --port 7401 --public-ip ${PUBLIC_IP:-127.0.0.1} --port-range 49000-49100
