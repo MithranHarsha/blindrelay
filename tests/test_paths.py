@@ -171,3 +171,41 @@ async def test_local_address_change_is_detected(world, monkeypatch):
     assert peer.direct.port == port
     addresses[:] = ["192.168.9.9"]
     await eventually(lambda: peer.direct.port != port)
+
+
+async def test_status_reports_zero_rtt(world):
+    await world.start()
+    _, _, sa, _ = await world.pair()
+    sa.paths.active.rtt = 0.0
+    status = sa.status()
+    assert status["rtt_ms"] == 0.0
+    assert any(p["rtt_ms"] == 0.0 for p in status["paths"])
+
+
+async def test_peer_start_closes_transports_on_signal_failure():
+    import pytest
+
+    from p2psf.identity import Identity
+    from p2psf.peer import Peer
+
+    with __import__("socket").socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+
+    peer = Peer(Identity.generate(), ("127.0.0.1", unused_port), None,
+                fast_config(allow_direct=False), bind_host="127.0.0.1")
+    with pytest.raises(OSError):
+        await peer.start()
+    assert peer.direct is not None and peer.direct.closed
+
+
+def test_peer_rejects_unpinned_expect_alias(tmp_path):
+    import pytest
+
+    from p2psf.errors import P2PError
+    from p2psf.identity import Identity, KnownPeers
+    from p2psf.peer import Peer
+
+    with pytest.raises(P2PError, match="unknown alias"):
+        Peer(Identity.generate(), ("127.0.0.1", 7400),
+             known_peers=KnownPeers(tmp_path / "known.json"), expect="bob")

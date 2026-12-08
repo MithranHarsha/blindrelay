@@ -78,3 +78,31 @@ def test_old_epoch_discarded():
         b.open(a.rekey())
         b.open(a.seal(t.DATA, b"."))
     assert reason(b, ancient) == "bad_epoch"
+
+
+def test_reliable_adaptive_rto_and_deferred_first_send():
+    from p2psf.reliable import Reliable
+
+    sent: list[bytes] = []
+    allow_send = False
+    rtt = 0.01
+
+    def send_cb(payload: bytes) -> bool:
+        if not allow_send:
+            return False
+        sent.append(payload)
+        return True
+
+    rel = Reliable(send_cb, lambda _: None, rto=0.3, rtt_getter=lambda: rtt)
+    assert rel.current_rto() == 0.15
+    rtt = 0.4
+    assert rel.current_rto() == pytest.approx(1.2)
+    rtt = 2.0
+    assert rel.current_rto() == 2.0
+
+    rel.send(b"hello")
+    assert sent == []
+    allow_send = True
+    rel.tick()  # first actual send after path became active is not a retransmit
+    assert len(sent) == 1
+    assert rel.retransmits == 0

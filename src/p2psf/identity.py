@@ -124,10 +124,22 @@ class KnownPeers:
             )
         return "match"
 
-    def mark_verified(self, alias: str) -> None:
-        if alias in self._peers:
-            self._peers[alias]["verified"] = True
-            self._save()
+    def mark_verified(self, alias: str) -> bool:
+        if alias not in self._peers:
+            return False
+        self._peers[alias]["verified"] = True
+        self._save()
+        return True
+
+    def list_all(self) -> dict[str, dict]:
+        return {alias: dict(entry) for alias, entry in self._peers.items()}
+
+    def remove(self, alias: str) -> bool:
+        if alias not in self._peers:
+            return False
+        del self._peers[alias]
+        self._save()
+        return True
 
     def _save(self) -> None:
         if not self.path:

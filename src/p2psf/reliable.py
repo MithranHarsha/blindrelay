@@ -15,10 +15,11 @@ _SEQ = struct.Struct("!BQ")
 
 
 class Reliable:
-    def __init__(self, send_datagram, deliver, rto: float = 0.3):
+    def __init__(self, send_datagram, deliver, rto: float = 0.3, rtt_getter=None):
         self._send = send_datagram  # returns False when there is no active path
         self._deliver = deliver
         self.rto = rto
+        self._rtt_getter = rtt_getter
         self._next_seq = 0
         self._queue: deque = deque()
         self._inflight: dict[int, list] = {}  # seq -> [data, sent_at, attempts]
@@ -37,6 +38,12 @@ class Reliable:
     def unacked(self) -> int:
         return len(self._queue) + len(self._inflight)
 
+    def current_rto(self) -> float:
+        rtt = self._rtt_getter() if self._rtt_getter else None
+        if rtt is None:
+            return self.rto
+        return max(0.15, min(2.0, rtt * 3.0))
+
     def pump(self) -> None:
         now = time.monotonic()
         while self._queue and len(self._inflight) < WINDOW:
@@ -46,9 +53,13 @@ class Reliable:
 
     def tick(self) -> None:
         now = time.monotonic()
+        base_rto = self.current_rto()
         for seq, entry in self._inflight.items():
             data, sent_at, attempts = entry
-            if now - sent_at >= min(self.rto * (1 << min(attempts, 3)), 2.0):
+            if sent_at == 0.0:
+                if self._send(_SEQ.pack(REL, seq) + data):
+                    entry[1] = now
+            elif now - sent_at >= min(base_rto * (1 << min(attempts, 3)), 2.0):
                 if self._send(_SEQ.pack(REL, seq) + data):
                     entry[1], entry[2] = now, attempts + 1
                     self.retransmits += 1

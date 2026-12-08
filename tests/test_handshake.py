@@ -18,12 +18,13 @@ from helpers import run_handshake
 def test_identity_file_is_private_and_reloadable(tmp_path):
     path = tmp_path / "id.key"
     first = Identity.load_or_create(path)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert Identity.load_or_create(path).peer_id == first.peer_id
     assert len(first.peer_id) == 26 and first.peer_id == peer_id_for(first.public_bytes)
-    os.chmod(path, 0o644)
-    with pytest.raises(P2PError):
-        Identity.load(path)
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        os.chmod(path, 0o644)
+        with pytest.raises(P2PError):
+            Identity.load(path)
 
 
 def test_tofu_pin_then_mismatch(tmp_path):
@@ -33,6 +34,21 @@ def test_tofu_pin_then_mismatch(tmp_path):
     assert KnownPeers(store).check_and_pin("bob", bob.public_bytes) == "match"
     with pytest.raises(PinMismatchError, match="HAS CHANGED"):
         KnownPeers(store).check_and_pin("bob", mallory.public_bytes)
+
+
+def test_known_peers_list_verify_and_remove(tmp_path):
+    store = tmp_path / "known_peers.json"
+    bob = Identity.generate()
+    peers = KnownPeers(store)
+    peers.check_and_pin("bob", bob.public_bytes)
+    assert list(peers.list_all()) == ["bob"]
+    assert not peers.list_all()["bob"]["verified"]
+    assert peers.mark_verified("bob")
+    assert not peers.mark_verified("unknown")
+    assert KnownPeers(store).list_all()["bob"]["verified"]
+    assert KnownPeers(store).remove("bob")
+    assert not KnownPeers(store).remove("bob")
+    assert KnownPeers(store).list_all() == {}
 
 
 def test_corrupt_pin_store_fails_closed(tmp_path):

@@ -54,7 +54,8 @@ class Path:
         self.type = ptype
         self.trusted = trusted  # listed in the peer's authenticated candidates
         self.state = State.CANDIDATE
-        self.outstanding: dict[bytes, float] = {}  # my unanswered challenges
+        self.outstanding: dict[bytes, float] = {}  # my unanswered challenges (monotonic)
+        self.outstanding_perf: dict[bytes, float] = {}  # high-res timestamps for RTT
         self.issued: deque = deque(maxlen=32)  # my recent challenges (sent_at, c)
         self.peer_challenge: bytes | None = None
         self.peer_challenge_at = 0.0
@@ -198,6 +199,7 @@ class PathManager:
         path.last_probe = now
         if self.send(path, t.PROBE, PROBE_FORMAT.pack(challenge, path.probes_sent)):
             path.outstanding[challenge] = now
+            path.outstanding_perf[challenge] = time.perf_counter()
             path.issued.append((now, challenge))
 
     def _start_probing(self, path: Path) -> None:
@@ -206,6 +208,7 @@ class PathManager:
         path.probes_sent = 0
         path.misses = 0
         path.outstanding.clear()
+        path.outstanding_perf.clear()
 
     # --- receiving -----------------------------------------------------------
 
@@ -261,11 +264,13 @@ class PathManager:
             self.counters["probe_ack_unmatched"] += 1
             return
         now = time.monotonic()
-        sample = now - sent_at
+        perf_sent = path.outstanding_perf.pop(challenge, None)
+        sample = max(0.0, time.perf_counter() - perf_sent) if perf_sent is not None else now - sent_at
         path.rtt = sample if path.rtt is None else 0.8 * path.rtt + 0.2 * sample
         for key, value in list(path.outstanding.items()):
             if value <= sent_at:
                 del path.outstanding[key]
+                path.outstanding_perf.pop(key, None)
         path.validated_at = now
         path.misses = 0
         if not path.validated:
@@ -374,6 +379,7 @@ class PathManager:
         was = path.state
         path.set_state(State.FAILED)
         path.outstanding.clear()
+        path.outstanding_perf.clear()
         if self._pending and self._pending["path"] is path:
             self._pending = None
         if path is self.active:
@@ -403,6 +409,7 @@ class PathManager:
                 for challenge, sent_at in list(path.outstanding.items()):
                     if now - sent_at > config.probe_timeout:
                         del path.outstanding[challenge]
+                        path.outstanding_perf.pop(challenge, None)
                         path.misses += 1
                 if (path.misses >= config.keepalive_max_missed
                         and path is self.active and not self.controlling):

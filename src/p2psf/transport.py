@@ -87,6 +87,7 @@ class SecureChannel:
 
         self.recv_epoch = 0
         self._recv_keys: dict[int, bytes] = {0: keys.recv}
+        self._recv_aeads: dict[int, AESGCM | ChaCha20Poly1305] = {0: self._aead(keys.recv)}
         self._path_send = self._aead(keys.path_send)
         self._path_recv = self._aead(keys.path_recv)
         self.window = ReplayWindow()
@@ -115,16 +116,19 @@ class SecureChannel:
         if header.type in PATH_KEY_TYPES:
             aead = self._path_recv
         else:
-            if header.epoch in self._recv_keys:
-                key = self._recv_keys[header.epoch]
+            if header.epoch in self._recv_aeads:
+                aead = self._recv_aeads[header.epoch]
+            elif header.epoch in self._recv_keys:
+                aead = self._aead(self._recv_keys[header.epoch])
+                self._recv_aeads[header.epoch] = aead
             elif self.recv_epoch < header.epoch <= self.recv_epoch + MAX_EPOCH_SKIP:
                 key = self._recv_keys[self.recv_epoch]
                 for epoch in range(self.recv_epoch + 1, header.epoch + 1):
                     key = ratchet(key)
                     new_keys[epoch] = key
+                aead = self._aead(key)
             else:
                 raise PacketError("bad_epoch")
-            aead = self._aead(key)
 
         try:
             payload = aead.decrypt(_nonce(header.number), data[HEADER.size:], data[:HEADER.size])
@@ -135,9 +139,11 @@ class SecureChannel:
         self.window.mark(header.number)
         if new_keys:
             self._recv_keys.update(new_keys)
+            self._recv_aeads[header.epoch] = aead
             self.recv_epoch = header.epoch
             for epoch in [e for e in self._recv_keys if e < self.recv_epoch - 1]:
                 del self._recv_keys[epoch]  # keep one old epoch for reordering
+                self._recv_aeads.pop(epoch, None)
             self.counters["rekeys_received"] += 1
         return header, payload
 

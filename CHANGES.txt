@@ -1,0 +1,278 @@
+blindrelay — Summary of All Changes
+====================================
+
+Generated: 2026-12-08
+Workspace: C:\Users\Rocki\Downloads\blindrelay-main\blindrelay-main
+
+Modified Files (14)
+-------------------
+  1. servers/signal_server.py
+  2. servers/relay_server.py
+  3. src/p2psf/identity.py
+  4. src/p2psf/netio.py
+  5. src/p2psf/relay_client.py
+  6. src/p2psf/transport.py
+  7. src/p2psf/pathmgr.py
+  8. src/p2psf/reliable.py
+  9. src/p2psf/peer.py
+ 10. src/p2psf/cli.py
+ 11. tests/test_handshake.py
+ 12. tests/test_transport.py
+ 13. tests/test_paths.py
+ 14. tests/test_e2e.py
+
+Also created during local setup (not part of source changes):
+  - .venv\ (Python 3.12 virtual environment with `pip install -e ".[dev]"`)
+  - p2p_secure_fallback.egg-info\ (created by editable install)
+
+
+========================================================================
+1. servers/signal_server.py
+========================================================================
+Change: Reliable dual-protocol (UDP + TCP) port allocation on startup
+Lines: 57-94 (`SignalServer.start`)
+
+Before:
+- Bound TCP via `asyncio.start_server(..., self.host, self.port)` first,
+  then bound the UDP reflector on that same TCP-assigned port.
+- On Windows, UDP and TCP excluded/reserved port ranges differ, so UDP
+  `create_datagram_endpoint` could fail with `PermissionError: [WinError 10013]`
+  and leave `self._server` open.
+
+After:
+- When `self.port != 0`: binds TCP and UDP on `self.port`; if UDP binding
+  raises `OSError`, closes and awaits `self._server` before re-raising.
+- When `self.port == 0`: allocates UDP port `0` first (`create_datagram_endpoint`),
+  then attempts `asyncio.start_server` on that port (up to 32 attempts),
+  keeping failed UDP sockets open until a shared port succeeds (so the OS does
+  not re-issue the same port), then closing all discarded UDP transports in
+  `finally`.
+
+
+========================================================================
+2. servers/relay_server.py
+========================================================================
+Changes: Constant-time token comparison, strict timestamp validation, clean stop
+Lines: 7, 107-116, 155-160, 174-177
+
+1) Added `import hmac`.
+2) `RelayServer.stop()` (lines 107-116):
+   - Now cancels and awaits both `self._task` and any in-flight `_allocate`
+     tasks in `self._pending` via `asyncio.gather(*tasks, return_exceptions=True)`
+     before freeing allocations and closing the UDP transport.
+3) `RelayServer.datagram_received()` (lines 155-160):
+   - Replaced `body[:TOKEN_LEN] != alloc.token` with
+     `len(body) < TOKEN_LEN or not hmac.compare_digest(body[:TOKEN_LEN], alloc.token)`.
+4) `RelayServer._allocate()` (lines 174-177):
+   - Added `if type(now) is not int: raise ValueError("bad ts")` before
+     `now.to_bytes(8, "big")`.
+
+
+========================================================================
+3. src/p2psf/identity.py
+========================================================================
+Change: Added TOFU pin store listing and removal helpers
+Lines: 127-143 (`KnownPeers`)
+
+- Updated `KnownPeers.mark_verified(alias: str) -> bool` to return `True` if
+  `alias` existed and was marked verified, or `False` otherwise.
+- Added `KnownPeers.list_all() -> dict[str, dict]` returning shallow copies of
+  all pinned peer entries.
+- Added `KnownPeers.remove(alias: str) -> bool` to delete a pinned alias and
+  persist `known_peers.json`.
+
+
+========================================================================
+4. src/p2psf/netio.py
+========================================================================
+Change: Guard against concurrent close during reflector retries
+Lines: 94-103 (`DirectTransport.query_reflector`)
+
+- Added `if self.closed or self._transport is None: return None` inside the
+  attempt loop before `self._transport.sendto(request, server)`.
+
+
+========================================================================
+5. src/p2psf/relay_client.py
+========================================================================
+Change: Guard against concurrent close during relay allocation retries
+Lines: 74-84 (`RelayTransport.open`)
+
+- Added `if self.closed or self._transport is None: break` inside the attempt
+  loop before sending `ALLOCATE`.
+
+
+========================================================================
+6. src/p2psf/transport.py
+========================================================================
+Change: Per-epoch receive AEAD cipher caching
+Lines: 88-149 (`SecureChannel`)
+
+Before:
+- `SecureChannel.open()` instantiated a new `self._aead(key)` object (`AESGCM`
+  or `ChaCha20Poly1305`) on every decrypted packet.
+
+After:
+- Added `self._recv_aeads: dict[int, AESGCM | ChaCha20Poly1305] = {0: self._aead(keys.recv)}`.
+- `SecureChannel.open()` reuses cached AEAD objects from `self._recv_aeads`
+  for known epochs, only adding new epochs to `self._recv_aeads` and pruning
+  old epochs (`< self.recv_epoch - 1`) after AEAD authentication succeeds.
+
+
+========================================================================
+7. src/p2psf/pathmgr.py
+========================================================================
+Change: High-resolution RTT measurement using `time.perf_counter()`
+Lines: 57-60, 198-213, 260-277, 375-384, 405-413
+
+Before:
+- RTT `sample` in `_on_probe_ack()` used `time.monotonic() - sent_at`, which on
+  Windows has ~15.6 ms tick resolution and reported `0.0 ms` on fast/localhost
+  links.
+
+After:
+- Added `Path.outstanding_perf: dict[bytes, float]` populated with
+  `time.perf_counter()` when sending probes in `_probe()`.
+- `_on_probe_ack()` computes `max(0.0, time.perf_counter() - perf_sent)` for
+  the RTT sample while keeping `time.monotonic()` for `probe_timeout` and all
+  other path timers.
+- Cleared/pruned `outstanding_perf` alongside `outstanding` in `_start_probing()`,
+  `_on_probe_ack()`, `_fail()`, and `tick()`.
+
+
+========================================================================
+8. src/p2psf/reliable.py
+========================================================================
+Change: RTT-adaptive RTO and deferred initial-send accounting
+Lines: 18-71 (`Reliable`)
+
+- Added optional `rtt_getter=None` parameter to `Reliable.__init__`.
+- Added `Reliable.current_rto() -> float`: returns
+  `max(0.15, min(2.0, rtt * 3.0))` when `rtt_getter()` returns a non-None
+  RTT, otherwise falls back to `self.rto`.
+- Updated `Reliable.tick()` to:
+  - Use `self.current_rto()` for exponential retransmit backoff.
+  - Perform the initial send when `sent_at == 0.0` (packet queued while no
+    active path was available) without incrementing `attempts` or
+    `self.retransmits`.
+
+
+========================================================================
+9. src/p2psf/peer.py
+========================================================================
+Changes: Zero-RTT status fix, startup cleanup, adaptive RTO wiring, `--expect` guard
+Lines: 12, 40-46, 157-166, 186-189, 199-208
+
+1) `Session.__init__` (lines 40-46):
+   - Passed `rtt_getter=lambda: self.paths.active.rtt if self.paths.active else None`
+     to `Reliable(...)`.
+2) `Session.status()` (lines 157-166):
+   - Changed `if active and active.rtt` and `if p.rtt` to
+     `if active and active.rtt is not None` and `if p.rtt is not None` so a
+     `0.0` second RTT formats as `0.0` instead of `None`.
+3) `Peer.__init__` (lines 186-189):
+   - Added fail-closed validation: if `expect` is provided and is neither a
+     pinned alias in `self.known` nor a 26-character peer ID, raises
+     `P2PError(f"unknown alias '{expect}'; pass a 26-character peer ID the first time")`.
+4) `Peer.start()` (lines 199-208):
+   - Wrapped `await self.signaling.connect()` in `try ... except Exception: await self.close(); raise`
+     so opened UDP sockets and relay tasks are cleaned up if signaling fails.
+
+
+========================================================================
+10. src/p2psf/cli.py
+========================================================================
+Changes: Safe cross-OS filenames, SHA-256 `.part` staging, disconnect UX, pin CLI
+Lines: 13, 28-61, 94-260, 290-370
+
+1) `sanitize_filename(raw)` (lines 28-41):
+   - Normalizes `\` and `/` before extracting the basename (preventing `..\`
+     traversal from Windows peers to POSIX receivers).
+   - Strips leading dots, limits length to 120 chars, and prefixes Windows
+     reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+     `LPT1`–`LPT9`) with `file-`.
+2) `_unquote_path(text)` (lines 44-48):
+   - Strips matching surrounding `'...'` or `"..."` on `/send` arguments so
+     paths containing spaces work cleanly without altering Windows backslashes.
+3) `FileReceiver` & `send_file()` (lines 94-184):
+   - `send_file()` computes `sha256` and includes it in `FILE_START`; aborts
+     cleanly if `session.closed.is_set()` or on `(TimeoutError, OSError, ValueError)`.
+   - `FileReceiver` writes incoming chunks to `.name.part`, hashes incrementally
+     with `hashlib.sha256()`, verifies `remaining == 0`, no excess bytes, and
+     matching `sha256` (when present, keeping `sha256` optional for backwards
+     compatibility) before promoting atomically with `os.replace()`.
+   - Discards `.part` files on checksum mismatch, incomplete transfer, or `close()`.
+4) `receive_loop()` (lines 187-225):
+   - Drains queued messages and races `session.recv()` with
+     `session.closed.wait()` so `* peer closed the session` prints immediately
+     when the remote peer closes the session.
+5) `stdin_lines()` (line 236):
+   - Changed `line.rstrip("\n")` to `line.rstrip("\r\n")`.
+6) Pin management commands (lines 52, 270-271, 326-369):
+   - Added CLI subcommands `p2psf-peer peers`, `p2psf-peer unpin <alias>`,
+     `p2psf-peer verify <alias>`, helper `format_known_peers()`, and in-chat
+     `/peers` command (listed in `HELP`).
+
+
+========================================================================
+11. tests/test_handshake.py
+========================================================================
+Lines: 18-51
+
+- Scoped POSIX `0o600` / `chmod 0o644` mode assertions in
+  `test_identity_file_is_private_and_reloadable` to `os.name == "posix"` while
+  keeping save/reload/peer_id checks active on all platforms.
+- Added `test_known_peers_list_verify_and_remove` covering `list_all()`,
+  `mark_verified()`, and `remove()`.
+
+
+========================================================================
+12. tests/test_transport.py
+========================================================================
+Lines: 83-108
+
+- Added `test_reliable_adaptive_rto_and_deferred_first_send` verifying
+  `current_rto()` clamping/scaling across RTT values and ensuring deferred
+  initial sends when no path is active do not inflate `retransmits`.
+
+
+========================================================================
+13. tests/test_paths.py
+========================================================================
+Lines: 176-209
+
+- Added `test_status_reports_zero_rtt` verifying `Session.status()` returns
+  `0.0` (not `None`) when `rtt == 0.0`.
+- Added `test_peer_start_closes_transports_on_signal_failure` verifying
+  `Peer.start()` closes `direct` when signaling cannot connect.
+- Added `test_peer_rejects_unpinned_expect_alias` verifying `Peer.__init__`
+  fails closed for an unknown, non-26-char `expect` alias.
+
+
+========================================================================
+14. tests/test_e2e.py
+========================================================================
+Lines: 56-67, 160-219
+
+- Updated `free_port()` to allocate a UDP socket first and check TCP on the
+  same port (matching `SignalServer.start()` for Windows compatibility).
+- Expanded `test_received_file_names_cannot_escape` to test Windows backslash
+  traversal (`..\..\evil.txt`), Windows reserved names (`CON`, `nul.txt`), and
+  `_unquote_path()`.
+- Added `test_file_receiver_verifies_sha256_and_discards_corrupt` testing
+  verified `.part` promotion, corrupt-checksum rejection/cleanup, and
+  incomplete-transfer `.part` cleanup.
+- Added `test_cli_pin_management_commands` testing `peers`, `verify`, and
+  `unpin` CLI subcommands.
+
+
+========================================================================
+Verification
+========================================================================
+- `.venv\Scripts\pytest -q`
+  Result: 87 passed, 2 skipped in 31.04s
+  (The 2 skipped tests are the Linux root network-namespace tests in
+  tests/test_e2e.py.)
+- `.venv\Scripts\python -u scripts\demo.py`
+  Result: exited with code 0; all 8 demo steps passed, with Step 7 reporting
+  sub-millisecond RTTs (`active path ... rtt=0.51 ms`, per-path `0.34-0.87 ms`).

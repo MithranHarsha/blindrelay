@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -25,9 +26,31 @@ from .reliable import MAX_MESSAGE
 TEXT, FILE_START, FILE_CHUNK, FILE_END = b"T", b"F", b"C", b"E"
 CHUNK = MAX_MESSAGE - 1
 MAX_FILE = 100 * 1024 * 1024
+_WINDOWS_RESERVED = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_filename(raw: object) -> str:
+    """Extract a safe single-segment filename across POSIX and Windows."""
+    leaf = str(raw).replace("\\", "/").rsplit("/", 1)[-1]
+    name = clean(leaf).lstrip(".")[:120] or "file"
+    if name.split(".", 1)[0].lower() in _WINDOWS_RESERVED:
+        return f"file-{name}"[:120]
+    return name
+
+
+def _unquote_path(text: str) -> Path:
+    arg = text.strip()
+    if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ('"', "'"):
+        arg = arg[1:-1]
+    return Path(arg).expanduser()
 
 HELP = """commands:
   /status           active path, RTT, counters, switch history
+  /peers            list pinned peers
   /send PATH        send a file
   /sas              show the short authentication string
   /verified         record that you compared the SAS with your peer
@@ -76,58 +99,131 @@ class FileReceiver:
         self.handle = None
         self.remaining = 0
         self.path: Path | None = None
+        self.part_path: Path | None = None
+        self.expected_sha256: str | None = None
+        self.hasher = None
+        self.corrupt = False
 
     def start(self, header: bytes) -> None:
         info = json.loads(header)
-        name = clean(os.path.basename(str(info["name"]))).lstrip(".")[:120] or "file"
+        name = sanitize_filename(info["name"])
         size = int(info["size"])
         if not 0 <= size <= MAX_FILE:
             raise ValueError("unreasonable file size")
+        expected = info.get("sha256")
+        if expected is not None and (not isinstance(expected, str) or len(expected) != 64):
+            raise ValueError("invalid sha256")
         self.directory.mkdir(parents=True, exist_ok=True)
         path, index = self.directory / name, 1
-        while path.exists():
-            path, index = self.directory / f"{index}-{name}", index + 1
+        part_path = path.with_name(f".{path.name}.part")
+        while path.exists() or part_path.exists():
+            path = self.directory / f"{index}-{name}"
+            part_path = path.with_name(f".{path.name}.part")
+            index += 1
         self.close()
-        self.handle, self.remaining, self.path = open(path, "xb"), size, path
+        self.handle = open(part_path, "xb")
+        self.remaining = size
+        self.path = path
+        self.part_path = part_path
+        self.expected_sha256 = expected.lower() if expected is not None else None
+        self.hasher = hashlib.sha256()
+        self.corrupt = False
         out(f"* receiving {path.name} ({size} bytes)")
 
     def chunk(self, data: bytes) -> None:
-        if self.handle and len(data) <= self.remaining:
-            self.handle.write(data)
-            self.remaining -= len(data)
+        if not self.handle:
+            return
+        if len(data) > self.remaining:
+            self.corrupt = True
+            return
+        self.handle.write(data)
+        self.hasher.update(data)
+        self.remaining -= len(data)
 
     def end(self) -> None:
-        if self.handle:
-            complete = self.remaining == 0
-            self.close()
-            out(f"* file {'saved to' if complete else 'INCOMPLETE at'} {self.path}")
+        if not self.handle:
+            return
+        handle, self.handle = self.handle, None
+        handle.close()
+        complete = self.remaining == 0 and not self.corrupt
+        digest_ok = (self.expected_sha256 is None
+                     or self.hasher.hexdigest() == self.expected_sha256)
+        if complete and digest_ok:
+            os.replace(self.part_path, self.path)
+            out(f"* file saved to {self.path}")
+        else:
+            if self.part_path:
+                self.part_path.unlink(missing_ok=True)
+            if complete and not digest_ok:
+                out(f"! file {self.path.name} failed checksum verification (discarded)")
+            else:
+                out(f"! file INCOMPLETE: {self.path.name} (discarded)")
+        self.part_path = None
 
     def close(self) -> None:
         if self.handle:
             self.handle.close()
             self.handle = None
+            if self.part_path:
+                self.part_path.unlink(missing_ok=True)
+                self.part_path = None
 
 
 async def send_file(session: Session, path: Path) -> None:
-    data = path.read_bytes()
-    if len(data) > MAX_FILE:
-        out("! file too large")
-        return
-    session.send(FILE_START + json.dumps({"name": path.name[:200], "size": len(data)}).encode())
-    for offset in range(0, len(data), CHUNK):
-        session.send(FILE_CHUNK + data[offset:offset + CHUNK])
-        while session.reliable.unacked > 256:
-            await asyncio.sleep(0.01)
-    session.send(FILE_END)
-    await session.drain(600)
-    out(f"* sent {path.name} ({len(data)} bytes)")
+    try:
+        data = path.read_bytes()
+        if len(data) > MAX_FILE:
+            out("! file too large")
+            return
+        digest = hashlib.sha256(data).hexdigest()
+        session.send(FILE_START + json.dumps(
+            {"name": path.name[:200], "size": len(data), "sha256": digest}
+        ).encode())
+        for offset in range(0, len(data), CHUNK):
+            if session.closed.is_set():
+                out("! file transfer aborted: session closed")
+                return
+            session.send(FILE_CHUNK + data[offset:offset + CHUNK])
+            while session.reliable.unacked > 256:
+                if session.closed.is_set():
+                    out("! file transfer aborted: session closed")
+                    return
+                await asyncio.sleep(0.01)
+        if session.closed.is_set():
+            out("! file transfer aborted: session closed")
+            return
+        session.send(FILE_END)
+        await session.drain(600)
+        out(f"* sent {path.name} ({len(data)} bytes)")
+    except (TimeoutError, OSError, ValueError) as exc:
+        out(f"! file transfer failed: {exc or 'timed out'}")
 
 
 async def receive_loop(session: Session, downloads: Path) -> None:
     files = FileReceiver(downloads)
+    closed_task = asyncio.create_task(session.closed.wait())
     try:
         while True:
-            message = await session.recv()
+            if not session.messages.empty():
+                message = session.messages.get_nowait()
+            elif session.closed.is_set():
+                out("* peer closed the session")
+                break
+            else:
+                recv_task = asyncio.create_task(session.recv())
+                done, _ = await asyncio.wait(
+                    {recv_task, closed_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if recv_task not in done:
+                    recv_task.cancel()
+                    await asyncio.gather(recv_task, return_exceptions=True)
+                    if not session.messages.empty():
+                        message = session.messages.get_nowait()
+                    else:
+                        out("* peer closed the session")
+                        break
+                else:
+                    message = recv_task.result()
             kind, body = message[:1], message[1:]
             try:
                 if kind == TEXT:
@@ -141,6 +237,8 @@ async def receive_loop(session: Session, downloads: Path) -> None:
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 out(f"! bad message from peer: {exc}")
     finally:
+        closed_task.cancel()
+        await asyncio.gather(closed_task, return_exceptions=True)
         files.close()
 
 
@@ -152,7 +250,7 @@ async def stdin_lines():
 
     def read() -> None:
         for line in sys.stdin:
-            loop.call_soon_threadsafe(queue.put_nowait, line.rstrip("\n"))
+            loop.call_soon_threadsafe(queue.put_nowait, line.rstrip("\r\n"))
         loop.call_soon_threadsafe(queue.put_nowait, None)
 
     threading.Thread(target=read, daemon=True).start()
@@ -189,6 +287,8 @@ class Chat:
             return False
         if name == "/help":
             out(HELP)
+        elif name == "/peers":
+            out(format_known_peers(self.peer.known.list_all()))
         elif name == "/block-direct":
             self.peer.direct.blocked = True
             out("* direct traffic is now dropped (simulated firewall)")
@@ -215,7 +315,7 @@ class Chat:
             if not session.rekey():
                 out("! no active path right now; try again in a moment")
         elif name == "/send":
-            path = Path(argument.strip()).expanduser()
+            path = _unquote_path(argument)
             if not path.is_file():
                 out("! no such file")
             else:
@@ -279,6 +379,11 @@ def build_parser() -> argparse.ArgumentParser:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("id", parents=[common], help="show (creating if needed) your peer ID")
+    sub.add_parser("peers", parents=[common], help="list pinned peers")
+    unpin = sub.add_parser("unpin", parents=[common], help="remove a pinned peer")
+    unpin.add_argument("alias", help="pinned alias or peer ID")
+    verify = sub.add_parser("verify", parents=[common], help="mark a pinned peer as verified")
+    verify.add_argument("alias", help="pinned alias or peer ID")
     listen = sub.add_parser("listen", parents=[network], help="wait for a peer")
     listen.add_argument("--expect", help="accept only this alias or peer ID")
     connect = sub.add_parser("connect", parents=[network], help="connect to a peer")
@@ -287,8 +392,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def format_known_peers(peers: dict[str, dict]) -> str:
+    if not peers:
+        return "* no pinned peers"
+    return "\n".join(
+        f"  {alias:<20} {entry.get('peer_id', '?')}  "
+        f"[{'verified' if entry.get('verified') else 'unverified'}]"
+        for alias, entry in sorted(peers.items())
+    )
+
+
 async def run(args) -> int:
     home = Path(args.home).expanduser()
+    known_path = home / "known_peers.json"
+    if args.command == "peers":
+        out(format_known_peers(KnownPeers(known_path).list_all()))
+        return 0
+    if args.command == "unpin":
+        if not KnownPeers(known_path).remove(args.alias):
+            out(f"! no pinned peer '{args.alias}'")
+            return 1
+        out(f"* unpinned '{args.alias}'")
+        return 0
+    if args.command == "verify":
+        if not KnownPeers(known_path).mark_verified(args.alias):
+            out(f"! no pinned peer '{args.alias}'")
+            return 1
+        out(f"* marked '{args.alias}' as verified")
+        return 0
     identity = Identity.load_or_create(home / "identity.key")
     if args.command == "id":
         out(identity.peer_id)

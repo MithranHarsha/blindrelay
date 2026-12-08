@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -104,8 +105,11 @@ class RelayServer(asyncio.DatagramProtocol):
         log.info("relay on %s:%d (advertising %s)", self.host, self.port, self.public_ip)
 
     async def stop(self) -> None:
-        if self._task:
-            self._task.cancel()
+        tasks = [t for t in (self._task, *self._pending) if t is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for client in list(self._allocations):
             self._free(client)
         if self._transport:
@@ -149,7 +153,8 @@ class RelayServer(asyncio.DatagramProtocol):
             task.add_done_callback(self._pending.discard)
             return
         alloc = self._allocations.get(addr)
-        if alloc is None or body[:TOKEN_LEN] != alloc.token:
+        if (alloc is None or len(body) < TOKEN_LEN
+                or not hmac.compare_digest(body[:TOKEN_LEN], alloc.token)):
             if len(data) >= 40:  # never larger than what provoked it
                 self._error(addr, "unknown allocation")
             return
@@ -168,6 +173,8 @@ class RelayServer(asyncio.DatagramProtocol):
             msg = json.loads(body)
             public, nonce = bytes.fromhex(msg["pubkey"]), bytes.fromhex(msg["nonce"])
             now = msg["ts"]
+            if type(now) is not int:
+                raise ValueError("bad ts")
             signed = ALLOCATE_CONTEXT + public + now.to_bytes(8, "big") + nonce
             if (abs(time.time() - now) > 120 or len(nonce) != 16
                     or not verify_signature(public, bytes.fromhex(msg["sig"]), signed)
